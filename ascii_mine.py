@@ -20,6 +20,7 @@ MODES = ("attack", "long", "endless")
 LIMITS = {"attack": 300, "long": 600, "endless": None}
 MODE_NAMES = {"attack": "ATTACK 5m", "long": "ATTACK 10m", "endless": "ENDLESS"}
 SCORES = Path(__file__).with_name("ascii_mine_scores.db")
+GIVEUP_PENALTY_PER_DEPTH = 1.2
 START_CASH = 100
 START_BAG = {'H': 12}
 LIGHTS = (('TORCH', 2, 0), ('LANTERN', 4, 100), ('FLASHLIGHT', 8, 500))
@@ -182,6 +183,7 @@ class Game:
         self.fall = 0
         self.jump_until = 0.0
         self.build_mode = False
+        self.giveup_pending = False
         self.next_action = 0.0
         self.next_gravity = 0.0
         self.started = None
@@ -209,6 +211,7 @@ class Game:
         limit = LIMITS[self.mode]
         if self.active() and limit is not None and self.elapsed(now) >= limit:
             self.finished = self.started + limit-self.elapsed_before
+            self.giveup_pending = False
             self.message = 'TIME UP! Unsold cargo does not count. R: retry, Q: quit.'
     def arrive(self, now):
         self.depth = max(self.depth,self.y)
@@ -217,6 +220,7 @@ class Game:
             self.die('LAVA', now)
             return
         if self.y == 0:
+            self.giveup_pending = False
             self.fall = 0
             if self.cargo:
                 amount = self.cargo
@@ -225,6 +229,7 @@ class Game:
                 self.message = f'SOLD ore for {amount} G!'
         self.world.reveal(self.x,self.y,LIGHTS[self.light_level][1])
     def die(self, reason, now):
+        self.giveup_pending = False
         if self.y > 0 and self.used:
             pos = (self.x,self.y)
             self.world.remains.setdefault(pos,Counter()).update(self.bag)
@@ -238,6 +243,26 @@ class Game:
         self.next_action=now+.35
         self.next_gravity=now+.2
         self.message=f'{reason}! Gear left underground. Respawned; timer still running.'
+    def give_up(self, now):
+        """Emergency return: lose ore, keep equipment, pay a depth-based time cost."""
+        if not self.active() or self.y <= 0:
+            return
+        penalty = self.y * GIVEUP_PENALTY_PER_DEPTH
+        self.giveup_pending = False
+        # Do not call die(): it creates a recoverable stash and restores HP.
+        for k in VALUES:
+            self.bag.pop(k, None)
+        self.elapsed_before += penalty
+        self.x, self.y = WIDTH//2, 0
+        self.fall = 0
+        self.jump_until = 0.0
+        self.build_mode = False
+        self.next_action = now + .35
+        self.next_gravity = now + .20
+        self.arrive(now)
+        self.message = f'GAVE UP! Ore lost. Time penalty: {penalty:.1f} sec.'
+        self.update_time(now)
+
     def supported(self):
         # A ladder supports a miner both on its rungs and at its top.
         # This lets the miner stop one cell above the top rung and dig sideways.
@@ -382,7 +407,23 @@ class Game:
         if not n: self.message='Bag full or insufficient cash.'; return
         self.cash-=n*price; self.bag[item]+=n; self.message=f'Bought {n} {item} for {n*price} G.'
     def action(self,key,now):
-        if not self.active() or now<self.next_action: return
+        if not self.active(): return
+        if self.giveup_pending:
+            if key == 'y':
+                self.give_up(now)
+            elif key == 'n':
+                self.giveup_pending = False
+                self.message = 'Give up cancelled.'
+            return
+        if now<self.next_action: return
+        if key == 'b':
+            if self.y > 0:
+                self.build_mode = False
+                self.giveup_pending = True
+                self.message = 'Confirm emergency return or cancel.'
+            else:
+                self.message = 'Already on the surface.'
+            return
         if self.build_mode:
             if key in DIR or key=='h':
                 if self.build(key): self.build_mode=False
@@ -455,6 +496,11 @@ def menu_lines(g):
     if not g.active():
         return ['SPACE: Start   M: Mode   N: New map   P: Scores   Q: Quit']
     common = 'R: Retry   Q: Quit' + ('   K: Save' if g.mode == 'endless' else '')
+    if g.giveup_pending:
+        penalty = g.y * GIVEUP_PENALTY_PER_DEPTH
+        return [f'GIVE UP? Depth {g.y}m | Time penalty {penalty:.1f} sec',
+                f'All unsold ore ({g.cargo}G) will be lost.',
+                'Y: Confirm   N: Cancel']
     if g.build_mode:
         return ['BUILD: Up/Down = ladder | Left/Right = walkway',
                 'H: Here   C/SPACE: Cancel', common]
@@ -467,7 +513,7 @@ def menu_lines(g):
                 'AUTO SELL | 1: Ladders (4G each, up to 5)   3: Heal 20G',
                 f'{light}   {bag}', common]
     return ['UNDERGROUND | Arrows/WASD: Move/Dig/Climb   SPACE: Jump/Dig up',
-            'H: Build   E: Recover   G: Loot   X: Discard', common]
+            'H: Build   E: Recover   G: Loot   X: Discard   B: Give up', common]
 
 
 def render(g,now,cols=80,rows=30,color=True):
@@ -672,8 +718,10 @@ def main():
                 if key=='p' and not g.active():
                     ranking=g.mode if g.mode!='endless' else 'attack'; prev=None
                     continue
-                if key=='q': break
-                if key=='r': g=Game(g.world.seed,g.mode)
+                if g.giveup_pending:
+                    if key: g.action(key,now)
+                elif key=='q': break
+                elif key=='r': g=Game(g.world.seed,g.mode)
                 elif key=='n' and not g.active(): g=Game(secrets.randbelow(999999),g.mode)
                 elif key=='m' and not g.active(): g=Game(g.world.seed,MODES[(MODES.index(g.mode)+1)%len(MODES)])
                 elif key==' ':
