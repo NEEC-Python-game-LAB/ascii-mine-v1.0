@@ -1,4 +1,4 @@
-"""ASCII MINE v1.0 - terminal mining game, Python 3 standard library only."""
+"""ASCII MINE v1.0.1 - terminal mining game, Python 3 standard library only."""
 import argparse
 import json
 import math
@@ -13,23 +13,30 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+from mine_locale import LOCALES, SETTINGS, Language, LanguageMenu, Text, clip, display_width
+
 WIDTH = 48
+TITLE = 'ASCII MINE v1.0.1'
 CHUNK = 32
 LIMIT = 300
 MODES = ("attack", "long", "endless")
 LIMITS = {"attack": 300, "long": 600, "endless": None}
-MODE_NAMES = {"attack": "ATTACK 5m", "long": "ATTACK 10m", "endless": "ENDLESS"}
+MODE_NAMES = {mode: f'mode_{mode}' for mode in MODES}
 SCORES = Path(__file__).with_name("ascii_mine_scores.db")
 GIVEUP_PENALTY_PER_DEPTH = 1.2
 START_CASH = 100
 START_BAG = {'H': 12}
-LIGHTS = (('TORCH', 2, 0), ('LANTERN', 4, 100), ('FLASHLIGHT', 8, 500))
+LIGHTS = (('torch', 2, 0), ('lantern', 4, 100), ('flashlight', 8, 500))
 BAGS = ((30, 0), (45, 500), (60, 2000))
 SAVE = Path(__file__).with_name('ascii_mine_v04_save.json')
 VALUES = {'o': 12, '$': 65, '*': 240, 'E': 150, 'S': 180, 'R': 320}
 DIG_TIME = {'#': .12, '%': .32, 'o': .22, '$': .30, '*': .42, 'E': .38, 'S': .40, 'R': .48}
 SOLID = set(DIG_TIME) | {'|'}
 ITEMS = ('H', *sorted(VALUES, key=VALUES.get, reverse=True))
+ITEM_NAMES = dict(zip('Ho$*ESR', ('item_ladder', 'item_iron', 'item_gold',
+                                 'item_diamond', 'item_emerald', 'item_sapphire',
+                                 'item_ruby')))
+DEATH_NAMES = {'LAVA': 'lava', 'FATAL FALL': 'fatal_fall'}
 DIR = {'U': (0,-1), 'D': (0,1), 'L': (-1,0), 'R': (1,0)}
 RESET = '\x1b[0m'
 
@@ -167,7 +174,8 @@ class World:
 
 
 class Game:
-    def __init__(self, seed, mode='attack'):
+    def __init__(self, seed, mode='attack', language=None):
+        self.language = language if language is not None else Language()
         self.world = World(seed)
         self.mode = mode
         self.score_saved = False
@@ -189,8 +197,16 @@ class Game:
         self.started = None
         self.elapsed_before = 0.0
         self.finished = None
-        self.message = 'SPACE to start. Down to dig. Surface sells ore automatically.'
+        self.message = Text('ready')
         self.world.reveal(self.x,self.y,LIGHTS[self.light_level][1])
+
+    @property
+    def message(self):
+        return self._message.render(self.language) if isinstance(self._message, Text) else self._message
+
+    @message.setter
+    def message(self, message):
+        self._message = message
 
     @property
     def capacity(self): return BAGS[self.bag_level][0]
@@ -206,13 +222,13 @@ class Game:
         if self.started is None:
             self.started = now
             self.next_gravity = now + .20
-            self.message = 'Dig, build, return, repeat!'
+            self.message = Text('started')
     def update_time(self, now):
         limit = LIMITS[self.mode]
         if self.active() and limit is not None and self.elapsed(now) >= limit:
             self.finished = self.started + limit-self.elapsed_before
             self.giveup_pending = False
-            self.message = 'TIME UP! Unsold cargo does not count. R: retry, Q: quit.'
+            self.message = Text('time_up')
     def arrive(self, now):
         self.depth = max(self.depth,self.y)
         tile = self.world.get(self.x,self.y)
@@ -226,7 +242,7 @@ class Game:
                 amount = self.cargo
                 self.cash += amount
                 for k in VALUES: self.bag.pop(k,None)
-                self.message = f'SOLD ore for {amount} G!'
+                self.message = Text('sold', amount=amount)
         self.world.reveal(self.x,self.y,LIGHTS[self.light_level][1])
     def die(self, reason, now):
         self.giveup_pending = False
@@ -242,7 +258,7 @@ class Game:
         self.deaths+=1
         self.next_action=now+.35
         self.next_gravity=now+.2
-        self.message=f'{reason}! Gear left underground. Respawned; timer still running.'
+        self.message=Text('death', reason=Text(DEATH_NAMES[reason]) if reason in DEATH_NAMES else reason)
     def give_up(self, now):
         """Emergency return: lose ore, keep equipment, pay a depth-based time cost."""
         if not self.active() or self.y <= 0:
@@ -260,7 +276,7 @@ class Game:
         self.next_action = now + .35
         self.next_gravity = now + .20
         self.arrive(now)
-        self.message = f'GAVE UP! Ore lost. Time penalty: {penalty:.1f} sec.'
+        self.message = Text('gave_up', penalty=penalty)
         self.update_time(now)
 
     def supported(self):
@@ -275,7 +291,7 @@ class Game:
         if damage:
             self.hp-=damage
             if self.hp<=0: self.die('FATAL FALL',now)
-            else: self.message=f'FALL DAMAGE -{damage} HP'
+            else: self.message=Text('fall_damage', damage=damage)
     def gravity(self, now):
         if not self.active(): return
         if self.supported():
@@ -298,10 +314,10 @@ class Game:
         if dy<0:
             if tile in SOLID: return
             if not (here=='H' or tile=='H'):
-                self.message='Use SPACE to jump or climb a ladder.'
+                self.message=Text('climb')
                 return
         if tile in VALUES and self.used>=self.capacity:
-            self.message='Bag full! Sell, build, or discard first.'
+            self.message=Text('bag_full_action')
             return
         if tile in DIG_TIME:
             self.world.put(x,y,' ')
@@ -323,13 +339,13 @@ class Game:
         if self.fall or now < self.jump_until or not self.supported():
             return
         if self.y <= 0:
-            self.message='No room to jump.'; return
+            self.message=Text('jump_blocked'); return
         tile = self.world.get(self.x, self.y-1)
         digging = tile in DIG_TIME
         if not digging and tile not in (' ', 'H', '='):
-            self.message='No room to jump.'; return
+            self.message=Text('jump_blocked'); return
         if tile in VALUES and self.used >= self.capacity:
-            self.message='Bag full! Sell, build, or discard first.'; return
+            self.message=Text('bag_full_action'); return
         if digging:
             self.world.put(self.x, self.y-1, ' ')
             if tile in VALUES: self.bag[tile] += 1
@@ -339,7 +355,7 @@ class Game:
         self.jump_until = now + delay + .70 if digging else now + .70
         self.next_gravity = self.jump_until
         self.next_action = now + delay
-        self.message = 'JUMP DIG! Move left/right onto a ledge.' if digging else 'JUMP! Move left/right onto a ledge.'
+        self.message = Text('jump_dig') if digging else Text('jump')
         self.arrive(now)
 
     def build(self, key):
@@ -352,22 +368,22 @@ class Game:
         elif key=='j': y+=1  # legacy shortcut
         elif key=='f': x+=self.face; tile='='  # legacy shortcut
         if not self.bag['H']:
-            self.message='No ladders left.'; return False
+            self.message=Text('no_ladders'); return False
         if y<=0 or self.world.get(x,y)!=' ':
-            self.message='Build only in empty underground space.'; return False
+            self.message=Text('build_blocked'); return False
         self.world.put(x,y,tile)
         self.bag['H']-=1
-        self.message='Vertical ladder placed.' if tile=='H' else 'Horizontal walkway placed.'
+        self.message=Text('ladder_placed') if tile=='H' else Text('walkway_placed')
         return True
     def recover(self):
         tile=self.world.get(self.x,self.y)
         if tile not in ('H','='):
-            self.message='Stand on a ladder/walkway to recover it.'; return
+            self.message=Text('recover_blocked'); return
         if self.used>=self.capacity:
-            self.message='Bag full.'; return
+            self.message=Text('bag_full'); return
         self.world.put(self.x,self.y,' ')
         self.bag['H']+=1
-        self.message='Ladder recovered. Mind the drop!'
+        self.message=Text('recovered')
     def loot(self):
         positions=[(self.x,self.y)]+[(self.x+dx,self.y+dy) for dx,dy in DIR.values()]
         moved=0
@@ -380,32 +396,32 @@ class Game:
                 if n:
                     self.bag[k]+=n; stash[k]-=n; moved+=n
             if not sum(stash.values()): del self.world.remains[p]
-        self.message=f'Recovered {moved} item(s).' if moved else 'No accessible loot / bag full.'
+        self.message=Text('looted', moved=moved) if moved else Text('no_loot')
     def shop(self,key):
-        if self.y!=0: self.message='Shop is on the surface.'; return
+        if self.y!=0: self.message=Text('shop_surface'); return
         if key=='3':
-            if self.hp==100: self.message='HP is full.'; return
-            if self.cash<20: self.message='Not enough cash.'; return
-            self.cash-=20; self.hp=min(100,self.hp+40); self.message='Healed +40 HP.'; return
+            if self.hp==100: self.message=Text('hp_full'); return
+            if self.cash<20: self.message=Text('cash_low'); return
+            self.cash-=20; self.hp=min(100,self.hp+40); self.message=Text('healed'); return
         if key in ('2','4'):
             light = key=='2'
             level = self.light_level if light else self.bag_level
             options = LIGHTS if light else BAGS
-            if level>=len(options)-1: self.message='Already at maximum level.'; return
+            if level>=len(options)-1: self.message=Text('upgrade_max'); return
             price=options[level+1][-1]
-            if self.cash<price: self.message=f'Need {price} G.'; return
+            if self.cash<price: self.message=Text('need_cash', price=price); return
             self.cash-=price
             if light:
                 self.light_level+=1
                 self.world.reveal(self.x,self.y,LIGHTS[self.light_level][1])
-                self.message=f'Upgraded to {LIGHTS[self.light_level][0]}.'
+                self.message=Text('light_upgraded', light=Text(LIGHTS[self.light_level][0]))
             else:
-                self.bag_level+=1; self.message=f'Bag capacity: {self.capacity}.'
+                self.bag_level+=1; self.message=Text('bag_upgraded', capacity=self.capacity)
             return
         item,price,n='H',4,5
         n=min(n,self.capacity-self.used,self.cash//price)
-        if not n: self.message='Bag full or insufficient cash.'; return
-        self.cash-=n*price; self.bag[item]+=n; self.message=f'Bought {n} {item} for {n*price} G.'
+        if not n: self.message=Text('buy_blocked'); return
+        self.cash-=n*price; self.bag[item]+=n; self.message=Text('bought', n=n, item=Text(ITEM_NAMES[item]), cost=n*price)
     def action(self,key,now):
         if not self.active(): return
         if self.giveup_pending:
@@ -413,16 +429,16 @@ class Game:
                 self.give_up(now)
             elif key == 'n':
                 self.giveup_pending = False
-                self.message = 'Give up cancelled.'
+                self.message = Text('giveup_cancel')
             return
         if now<self.next_action: return
         if key == 'b':
             if self.y > 0:
                 self.build_mode = False
                 self.giveup_pending = True
-                self.message = 'Confirm emergency return or cancel.'
+                self.message = Text('giveup_prompt')
             else:
-                self.message = 'Already on the surface.'
+                self.message = Text('at_surface')
             return
         if self.build_mode:
             if key in DIR or key=='h':
@@ -430,13 +446,13 @@ class Game:
                 self.next_action=now+.10
                 return
             if key=='c':
-                self.build_mode=False; self.message='Build cancelled.'; return
+                self.build_mode=False; self.message=Text('build_cancel'); return
             # Other actions leave placement mode rather than silently placing.
             self.build_mode=False
         if key in DIR: self.move(key,now); return
         if key=='h':
             self.build_mode=True
-            self.message='BUILD: arrows select direction, H here, C cancel.'
+            self.message=Text('build_prompt')
             return
         elif key in ('j','f'): self.build(key)
         elif key=='e': self.recover()
@@ -444,16 +460,16 @@ class Game:
         elif key==' ': self.jump(now); return
         elif key in ('1','2','3','4'): self.shop(key)
         elif key=='x':
-            if self.bag['o']>0: self.bag['o']-=1; self.message='Discarded 1 iron.'
-            elif self.bag['H']>0: self.bag['H']-=1; self.message='Discarded 1 ladder.'
+            if self.bag['o']>0: self.bag['o']-=1; self.message=Text('discard_iron')
+            elif self.bag['H']>0: self.bag['H']-=1; self.message=Text('discard_ladder')
             else:
                 item=next((k for k in sorted(VALUES,key=VALUES.get) if self.bag[k]),None)
-                if item: self.bag[item]-=1; self.message=f'Discarded 1 {item}.'
-                else: self.message='No item to discard.'
+                if item: self.bag[item]-=1; self.message=Text('discard_item', item=Text(ITEM_NAMES[item]))
+                else: self.message=Text('nothing_to_discard')
         else: return
         self.next_action=now+.10
     def save(self,path,now):
-        if self.mode!='endless': raise ValueError('Only endless mode can be saved.')
+        if self.mode!='endless': raise ValueError(self.language.translate('save_endless'))
         w=self.world
         data={'version':3,'light_level':self.light_level,'bag_level':self.bag_level,'seed':w.seed,'chunks':w.chunks,'seen':list(w.seen),
               'remains':[[*p,dict(v)] for p,v in w.remains.items()], 'x':self.x,'y':self.y,'face':self.face,
@@ -462,15 +478,16 @@ class Game:
         temp=path.with_suffix(path.suffix+'.tmp')
         temp.write_text(json.dumps(data,separators=(',',':')),encoding='utf-8'); temp.replace(path)
     @classmethod
-    def load(cls,path):
+    def load(cls,path,language=None):
         d=json.loads(path.read_text(encoding='utf-8'))
-        if d['version']!=3: raise ValueError('Unsupported save version.')
-        g=cls(d['seed'],'endless'); w=g.world
+        language = language if language is not None else Language()
+        if d['version']!=3: raise ValueError(language.translate('save_version'))
+        g=cls(d['seed'],'endless',language); w=g.world
         w.chunks={int(k):v for k,v in d['chunks'].items()}
         w.seen={tuple(p) for p in d['seen']}
         w.remains={(x,y):Counter(v) for x,y,v in d['remains']}
         for k in ('x','y','face','cash','hp','depth','deaths','fall','light_level','bag_level'): setattr(g,k,d[k])
-        g.bag=Counter(d['bag']); g.elapsed_before=d['elapsed']; g.message='Save loaded. SPACE to resume.'
+        g.bag=Counter(d['bag']); g.elapsed_before=d['elapsed']; g.message=Text('loaded')
         return g
 
 
@@ -490,41 +507,45 @@ def format_clock(seconds, remaining=False):
 
 
 def menu_lines(g):
-    # Show only the actions relevant to the current game state/location.
+    tr = g.language.translate
     if g.finished is not None:
-        return ['R: Retry   N: New map   M: Mode   P: Scores   Q: Quit']
+        return [tr('menu_finished')]
     if not g.active():
-        return ['SPACE: Start   M: Mode   N: New map   P: Scores   Q: Quit']
-    common = 'R: Retry   Q: Quit' + ('   K: Save' if g.mode == 'endless' else '')
+        return [tr('menu_ready')]
+    common = tr('menu_common')
+    if g.mode == 'endless':
+        common += '   ' + tr('menu_save')
     if g.giveup_pending:
         penalty = g.y * GIVEUP_PENALTY_PER_DEPTH
-        return [f'GIVE UP? Depth {g.y}m | Time penalty {penalty:.1f} sec',
-                f'All unsold ore ({g.cargo}G) will be lost.',
-                'Y: Confirm   N: Cancel']
+        return [tr('menu_giveup', depth=g.y, penalty=penalty),
+                tr('menu_giveup_loss', cargo=g.cargo), tr('menu_giveup_keys')]
     if g.build_mode:
-        return ['BUILD: Up/Down = ladder | Left/Right = walkway',
-                'H: Here   C/SPACE: Cancel', common]
+        return [tr('menu_build'), tr('menu_build_keys'), common]
     if g.y == 0:
-        light = (f'2: {LIGHTS[g.light_level+1][0]} {LIGHTS[g.light_level+1][-1]}G'
-                 if g.light_level < len(LIGHTS)-1 else 'Light: MAX')
-        bag = (f'4: Bag {BAGS[g.bag_level+1][0]} slots {BAGS[g.bag_level+1][-1]}G'
-               if g.bag_level < len(BAGS)-1 else 'Bag: MAX')
-        return ['SURFACE | Arrows/WASD: Move/Dig   H: Build',
-                'AUTO SELL | 1: Ladders (4G each, up to 5)   3: Heal 20G',
-                f'{light}   {bag}', common]
-    return ['UNDERGROUND | Arrows/WASD: Move/Dig/Climb   SPACE: Jump/Dig up',
-            'H: Build   E: Recover   G: Loot   X: Discard   B: Give up', common]
+        light = tr('light_max')
+        if g.light_level < len(LIGHTS) - 1:
+            name, _, price = LIGHTS[g.light_level + 1]
+            light = tr('menu_light', light=Text(name), price=price)
+        bag = tr('bag_max')
+        if g.bag_level < len(BAGS) - 1:
+            capacity, price = BAGS[g.bag_level + 1]
+            bag = tr('menu_bag', capacity=capacity, price=price)
+        return [tr('menu_surface'), tr('menu_shop'), f'{light}   {bag}', common]
+    return [tr('menu_underground'), tr('menu_tools'), common]
 
 
 def render(g,now,cols=80,rows=30,color=True):
-    w=g.world
+    w = g.world
+    tr = g.language.translate
     limit = LIMITS[g.mode]
-    clock = ('LEFT ' + format_clock(limit-g.elapsed(now), remaining=True)
-             if limit is not None else 'ELAPSED ' + format_clock(g.elapsed(now)))
-    lines=[f'ASCII MINE v1.0 | {MODE_NAMES[g.mode]} | {clock}',
-           f'CASH {g.cash}G  CARGO {g.cargo}G  HP {g.hp}  BAG {g.used}/{g.capacity}',
-           f'DEPTH {g.y}m  MAX {g.depth}m  DEATHS {g.deaths}  SEED {w.seed}',
-           f'H:{g.bag["H"]} Fe:{g.bag["o"]} Au:{g.bag["$"]} D:{g.bag["*"]} E:{g.bag["E"]} S:{g.bag["S"]} R:{g.bag["R"]} | {LIGHTS[g.light_level][0]}']
+    clock = (tr('clock_left', clock=format_clock(limit-g.elapsed(now), remaining=True))
+             if limit is not None else tr('clock_elapsed', clock=format_clock(g.elapsed(now))))
+    lines = [f"{TITLE} | {tr(MODE_NAMES[g.mode])} | {clock}",
+             tr('hud_cash', cash=g.cash, cargo=g.cargo, hp=g.hp, used=g.used, capacity=g.capacity),
+             tr('hud_depth', depth=g.y, max_depth=g.depth, deaths=g.deaths, seed=w.seed),
+             tr('hud_items', ladder=g.bag['H'], iron=g.bag['o'], gold=g.bag['$'],
+                diamond=g.bag['*'], emerald=g.bag['E'], sapphire=g.bag['S'], ruby=g.bag['R'],
+                light=Text(LIGHTS[g.light_level][0]))]
     footer = menu_lines(g) + [g.message]
     # Keep the map area stable when switching between menus. Reserve one
     # terminal row to avoid automatic scrolling at the bottom edge.
@@ -545,16 +566,17 @@ def render(g,now,cols=80,rows=30,color=True):
             line.append(paint(ch,color))
         lines.append(''.join(line))
     if g.finished is not None:
-        footer[-1] = f'TIME UP! SCORE {g.cash}G | UNSOLD {g.cargo}G (not counted)'
-        footer.append('Score saved.' if g.score_saved else g.message)
+        footer[-1] = tr('result', cash=g.cash, cargo=g.cargo)
+        footer.append(tr('score_saved') if g.score_saved else g.message)
     lines += footer
-    # Every visible glyph is ASCII; never split a map's ANSI escape sequence.
+    # Limit text by terminal cells and leave the colored map intact.
     for i in list(range(4))+list(range(4+vh,len(lines))):
-        lines[i]=lines[i][:max(1,cols-1)]
+        lines[i]=clip(lines[i], max(1, cols-1))
     return '\n'.join(lines)
 
 @contextmanager
-def terminal():
+def terminal(language=None):
+    tr = (language if language is not None else Language()).translate
     if os.name == 'nt':
         import ctypes
         kernel = ctypes.windll.kernel32
@@ -566,9 +588,9 @@ def terminal():
         handle = kernel.GetStdHandle(-11)
         mode = wintypes.DWORD()
         if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
-            raise RuntimeError('Run in a terminal, not the debug output panel.')
+            raise RuntimeError(tr('terminal_required'))
         if not kernel.SetConsoleMode(handle, mode.value | 0x0004):
-            raise RuntimeError('This terminal does not support ANSI colors.')
+            raise RuntimeError(tr('terminal_ansi'))
         try:
             yield
         finally:
@@ -650,23 +672,46 @@ class ScoreStore:
                 (mode,limit)).fetchall()
 
 
-def score_screen(store, mode):
-    lines = [f'ASCII MINE v1.0 | HIGH SCORES | {MODE_NAMES[mode]}', '',
-             ' RK       CASH   DEPTH  DEATHS       SEED     UNSOLD',
-             ' --------------------------------------------------']
+def score_screen(store, mode, language=None):
+    tr = (language if language is not None else Language()).translate
+    labels = [tr(key) for key in ('rank', 'cash', 'depth', 'deaths', 'seed', 'unsold')]
+    widths = [max(minimum, display_width(label))
+              for minimum, label in zip((3, 10, 7, 7, 10, 10), labels)]
+    entries = []
+    detail = None
     try:
         entries = store.top(mode)
-        for i, (cash, depth, deaths, seed, unsold) in enumerate(entries,1):
-            lines.append(f'{i:3} {cash:10} {depth:7} {deaths:7} {seed:10} {unsold:10}')
         if not entries:
-            lines.append(' No completed runs yet.')
+            detail = tr('scores_empty')
     except (sqlite3.Error, OSError) as e:
-        lines.append(f'Cannot read scores: {e}')
-    lines += ['', '1: 5 min   2: 10 min   P/SPACE: Return   Q: Quit']
+        detail = tr('scores_read_failed', error=e)
+    rows = [labels] + [[str(i), *map(str, entry)] for i, entry in enumerate(entries, 1)]
+    widths = [max(width, *(display_width(row[i]) for row in rows))
+              for i, width in enumerate(widths)]
+    table = [' '.join(' ' * (width - display_width(value)) + value
+                      for width, value in zip(widths, row)) for row in rows]
+    lines = [f"{TITLE} | {tr('scores_title')} | {tr(MODE_NAMES[mode])}",
+             '', table[0], '-' * display_width(table[0]), *table[1:]]
+    if detail is not None:
+        lines.append(detail)
+    lines += ['', tr('scores_keys')]
     return '\n'.join(lines)
 
 
+def fit_screen(frame, cols):
+    return '\n'.join(clip(line, max(1, cols-1)) for line in frame.split('\n'))
+
+
+def draw_frame(frame, previous):
+    if frame != previous:
+        sys.stdout.write('\x1b[H' + frame.replace('\n', '\x1b[K\n') + '\x1b[K\x1b[J')
+        sys.stdout.flush()
+    return frame
+
+
 def main():
+    language = Language(LOCALES, SETTINGS)
+    tr = language.translate
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--mode',choices=MODES,default='attack')
     p.add_argument('--seed',type=int,default=None)
@@ -679,18 +724,19 @@ def main():
     args=p.parse_args()
     store=ScoreStore(args.score_file)
     if args.scores:
-        print(score_screen(store,'attack'))
+        print(score_screen(store,'attack',language))
         print()
-        print(score_screen(store,'long'))
+        print(score_screen(store,'long',language))
         return
     seed=args.seed if args.seed is not None else secrets.randbelow(999999)
-    try: g=Game.load(args.save_file) if args.load else Game(seed,args.mode)
-    except (OSError,ValueError,KeyError,TypeError) as e: p.error(f'Cannot load save: {e}')
+    try: g=Game.load(args.save_file,language) if args.load else Game(seed,args.mode,language)
+    except (OSError,ValueError,KeyError,TypeError) as e: p.error(tr('load_failed', error=e))
     if args.preview:
         print(render(g,0,color=False)); return
-    if not sys.stdin.isatty() or not sys.stdout.isatty(): p.error('Run in a real terminal (VS Code terminal or Command Prompt).')
+    if not sys.stdin.isatty() or not sys.stdout.isatty(): p.error(tr('terminal_required'))
     kb=Keyboard(); prev=None; ranking=None
-    with terminal():
+    language_menu = None
+    with terminal(language):
         sys.stdout.write('\x1b[2J\x1b[H\x1b[?25l')
         try:
             while True:
@@ -698,20 +744,32 @@ def main():
                 if g.finished is not None and not g.score_saved and not getattr(g,'score_error',False):
                     try: store.record(g)
                     except (sqlite3.Error,OSError) as e:
-                        g.message=f'Score save failed: {e}'
+                        g.message = Text('scores_write_failed', error=e)
                         # Do not hammer a locked/unwritable database every frame.
                         # A restart is still possible; the game result stays visible.
                         g.score_saved = False
                         if not getattr(g,'score_error',False): g.score_error=True
                 key=kb.read()
+                cols, rows = shutil.get_terminal_size((80,30))
+                if key == 'l' and not g.active() and ranking is None and language_menu is None:
+                    language_menu = LanguageMenu(language)
+                    key = None
+                if language_menu is not None:
+                    if language_menu.handle(key):
+                        language_menu = None
+                        prev = None
+                        key = None
+                    else:
+                        prev = draw_frame(fit_screen(language_menu.render(), cols), prev)
+                        time.sleep(.025)
+                        continue
                 if ranking is not None:
                     if key=='q': break
                     if key in ('p',' '): ranking=None; prev=None
                     elif key in ('1','2'): ranking='attack' if key=='1' else 'long'
                     if ranking is not None:
-                        frame=score_screen(store,ranking) if key or prev is None else prev
-                        if frame!=prev:
-                            sys.stdout.write('\x1b[H'+frame.replace('\n','\x1b[K\n')+'\x1b[K\x1b[J'); sys.stdout.flush(); prev=frame
+                        frame=fit_screen(score_screen(store,ranking,language), cols) if key or prev is None else prev
+                        prev = draw_frame(frame, prev)
                         time.sleep(.025)
                         continue
                     key=None
@@ -721,22 +779,21 @@ def main():
                 if g.giveup_pending:
                     if key: g.action(key,now)
                 elif key=='q': break
-                elif key=='r': g=Game(g.world.seed,g.mode)
-                elif key=='n' and not g.active(): g=Game(secrets.randbelow(999999),g.mode)
-                elif key=='m' and not g.active(): g=Game(g.world.seed,MODES[(MODES.index(g.mode)+1)%len(MODES)])
+                elif key=='r': g=Game(g.world.seed,g.mode,language)
+                elif key=='n' and not g.active(): g=Game(secrets.randbelow(999999),g.mode,language)
+                elif key=='m' and not g.active(): g=Game(g.world.seed,MODES[(MODES.index(g.mode)+1)%len(MODES)],language)
                 elif key==' ':
-                    if g.build_mode: g.build_mode=False; g.message='Build cancelled.'
+                    if g.build_mode: g.build_mode=False; g.message=Text('build_cancel')
                     elif g.started is None: g.start(now)
                     else: g.action(key,now)
                 elif key=='k':
-                    try: g.save(args.save_file,now); g.message=f'Saved: {args.save_file.name} (use --load)'
-                    except (OSError,ValueError) as e: g.message=str(e)
+                    try: g.save(args.save_file,now); g.message=Text('saved', file=args.save_file.name)
+                    except ValueError: g.message=Text('save_endless')
+                    except OSError as e: g.message=Text('save_failed', error=e)
                 elif key: g.action(key,now)
                 g.gravity(now)
-                size=shutil.get_terminal_size((80,30))
-                frame=render(g,now,size.columns,size.lines,not args.no_color)
-                if frame!=prev:
-                    sys.stdout.write('\x1b[H'+frame.replace('\n','\x1b[K\n')+'\x1b[K\x1b[J'); sys.stdout.flush(); prev=frame
+                frame=render(g,now,cols,rows,not args.no_color)
+                prev = draw_frame(frame, prev)
                 time.sleep(.025)
         except KeyboardInterrupt: pass
 
