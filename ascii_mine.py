@@ -1,4 +1,4 @@
-"""ASCII MINE v1.0.1 - terminal mining game, Python 3 standard library only."""
+"""ASCII MINE v1.0.2 - terminal mining game, Python 3 standard library only."""
 import argparse
 import json
 import math
@@ -16,7 +16,7 @@ from pathlib import Path
 from mine_locale import LOCALES, SETTINGS, Language, LanguageMenu, Text, clip, display_width
 
 WIDTH = 48
-TITLE = 'ASCII MINE v1.0.1'
+TITLE = 'ASCII MINE v1.0.2'
 CHUNK = 32
 LIMIT = 300
 MODES = ("attack", "long", "endless")
@@ -534,6 +534,38 @@ def menu_lines(g):
     return [tr('menu_underground'), tr('menu_tools'), common]
 
 
+# Countdown palette: yellow first, then orange and red near time-up.
+# RGB is interpolated between the remaining-second control points.
+HUD_COLORS = (
+    (0, (220, 25, 25)), (5, (240, 65, 10)),
+    (10, (255, 135, 0)), (15, (255, 195, 0)),
+    (25, (255, 220, 0)), (30, (240, 210, 0)),
+    (45, (145, 125, 0)), (60, (50, 46, 15)),
+)
+
+
+def hud_style(g, now):
+    limit = LIMITS[g.mode]
+    if limit is None or g.started is None:
+        return ''
+    remaining = max(0, min(limit, math.ceil(limit - g.elapsed(now))))
+    if remaining > 60:
+        return ''
+    for (lo, a), (hi, b) in zip(HUD_COLORS, HUD_COLORS[1:]):
+        if remaining <= hi:
+            ratio = (remaining - lo) / (hi - lo)
+            r, green, blue = (round(x + (y - x) * ratio)
+                              for x, y in zip(a, b))
+            break
+    # Choose black or white text for contrast against the background.
+    def linear(c):
+        c /= 255
+        return c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+    luminance = .2126 * linear(r) + .7152 * linear(green) + .0722 * linear(blue)
+    fg = 30 if luminance > .179 else 97
+    return f'\x1b[{fg};48;2;{r};{green};{blue}m'
+
+
 def render(g,now,cols=80,rows=30,color=True):
     w = g.world
     tr = g.language.translate
@@ -572,6 +604,12 @@ def render(g,now,cols=80,rows=30,color=True):
     # Limit text by terminal cells and leave the colored map intact.
     for i in list(range(4))+list(range(4+vh,len(lines))):
         lines[i]=clip(lines[i], max(1, cols-1))
+    # Apply ANSI only after clipping so escape sequences do not consume cells.
+    style = hud_style(g, now) if color else ''
+    if style:
+        width = max(1, cols-1)
+        for i in range(4):
+            lines[i] = style + lines[i] + ' ' * max(0, width - display_width(lines[i])) + RESET
     return '\n'.join(lines)
 
 @contextmanager
