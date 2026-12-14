@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from ascii_mine import Game, World, ScoreStore, render, menu_lines
+from ascii_mine import Game, World, ScoreStore, render, menu_lines, hud_style
 
 
 class MineTests(unittest.TestCase):
@@ -30,6 +30,27 @@ class MineTests(unittest.TestCase):
             g.update_time(100000)
             self.assertTrue(g.active())
             self.assertFalse(store.record(g))
+
+    def test_hud_countdown_colors(self):
+        for mode, limit in [('attack', 300), ('long', 600)]:
+            g = Game(42, mode)
+            self.assertEqual(hud_style(g, 0), '')
+            g.start(1000)
+            self.assertEqual(hud_style(g, 1000 + limit - 61), '')
+            for remaining, rgb in [(60, '50;46;15'), (45, '145;125;0'),
+                                   (30, '240;210;0'), (20, '255;208;0'),
+                                   (10, '255;135;0'), (0, '220;25;25')]:
+                now = 1000 + limit - remaining
+                self.assertIn('48;2;' + rgb + 'm', hud_style(g, now))
+                frame = render(g, now, color=True).splitlines()
+                self.assertTrue(all('48;2;' in line for line in frame[:4]))
+                self.assertTrue(all('48;2;' not in line for line in frame[4:]))
+                self.assertNotIn('\x1b', render(g, now, color=False))
+            g.update_time(1000 + limit)
+            self.assertIn('48;2;220;25;25m', hud_style(g, 2000))
+        g = Game(42, 'endless')
+        g.start(1000)
+        self.assertEqual(hud_style(g, 2000), '')
 
     def test_seed_and_deep_world(self):
         a, b = World(123), World(123)
